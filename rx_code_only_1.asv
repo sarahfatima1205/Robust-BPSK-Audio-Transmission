@@ -1,0 +1,162 @@
+% =========================================================
+% FINAL RECEIVER (ROBUST - NO 50% BER)
+% =========================================================
+
+clc; clear; close all;
+
+MODE    = 'bpsk_cod';
+RX_FILE = 'Acquired_IQ_Diff.csv';
+
+load('tx_metadata.mat');
+
+if ~exist('DAC_RATE','var')
+    DAC_RATE = Fs_hw * UPSAMPLE;
+end
+
+
+% ================= LOAD SIGNAL =================
+rx_raw = readmatrix(RX_FILE);
+
+if size(rx_raw,2) >= 2
+rx_raw = rx_raw(:,1); % use I channel
+end
+
+rx_raw = rx_raw(:);
+fprintf('Loaded %d samples\n', length(rx_raw));
+
+% ================= NORMALISE =================
+rx_raw = rx_raw - mean(rx_raw);
+rx_raw = rx_raw / (max(abs(rx_raw)) + eps);
+
+% ================= CFO ESTIMATION =================
+N_fft = 2^nextpow2(min(length(rx_raw), 200000));
+
+N_use = min(N_fft, length(rx_raw));
+sig_sq = rx_raw(1:N_use).^2;
+
+S = abs(fft(sig_sq, N_fft));
+S(1:5) = 0;
+
+[~, idx] = max(S);
+
+f_cfo = (idx-1)/N_fft;
+if f_cfo > 0.5
+f_cfo = f_cfo - 1;
+end
+f_cfo = f_cfo / 2;
+
+fprintf('CFO = %.6f\n', f_cfo);
+
+% ================= APPLY CFO =================
+t = (0:length(rx_raw)-1)';
+rx_corr = rx_raw .* exp(-1j*2*pi*f_cfo*t);
+rx_corr = real(rx_corr);
+
+% ================= SYMBOL TIMING =================
+N_symbols_total = PN_LEN + N_enc;
+spsym_rx = length(rx_corr) / N_symbols_total;
+
+fprintf('Samples/symbol = %.4f\n', spsym_rx);
+
+% ================= PN SYNC =================
+pn_up = repelem(2*pn - 1, UPSAMPLE);
+
+tx_time = (0:length(pn_up)-1) / DAC_RATE;
+rx_time = (0:length(rx_corr)-1) / (DAC_RATE * spsym_rx / UPSAMPLE);
+
+pn_ref = interp1(tx_time, pn_up, rx_time, 'linear', 'extrap');
+
+xc = abs(conv(rx_corr, flip(pn_ref), 'same'));
+[~, peak_idx] = max(xc);
+
+frame_start = peak_idx;
+fprintf('Frame start = %d\n', frame_start);
+
+% ================= FRACTIONAL SAMPLING =================
+first_center = frame_start + spsym_rx/2;
+
+sym_idx = first_center + (0:N_symbols_total-1)*spsym_rx;
+sym_idx = max(1, min(sym_idx, length(rx_corr)-1));
+
+rx_sym_full = interp1(1:length(rx_corr), rx_corr, sym_idx, 'linear');
+
+rx_pn = rx_sym_full(1:PN_LEN);
+rx_payload_sym = rx_sym_full(PN_LEN+1:end);
+
+% ================= PHASE CORRECTION =================
+pn_rx_bits = double(rx_pn > 0);
+
+if sum(pn_rx_bits == pn) < PN_LEN/2
+rx_payload_sym = -rx_payload_sym;
+fprintf('Phase corrected\n');
+end
+
+% ================= DEMODULATION =================
+hard_bits = double(rx_payload_sym > 0);
+
+switch MODE
+case 'bpsk_unc'
+rx_src = hard_bits;
+
+case 'bpsk_cod'
+    rx_src = double(decode(hard_bits,7,4,'hamming/binary'));
+
+case 'dbpsk_unc'
+    rx_src = diff_decode(hard_bits);
+
+case 'dbpsk_cod'
+    ham = double(decode(hard_bits,7,4,'hamming/binary'));
+    rx_src = diff_decode(ham);
+
+end
+
+% ================= BER =================
+L = min(length(rx_src), length(src_bits));
+rx_src = rx_src(1:L);
+ref = src_bits(1:L);
+
+n_errors = sum(rx_src ~= ref);
+BER = n_errors / L;
+
+fprintf('\n============================\n');
+fprintf('BER       = %.5f\n', BER);
+fprintf('Accuracy  = %.2f%%\n', (1-BER)*100);
+fprintf('============================\n');
+
+if BER > 0.45
+fprintf('WARNING: BER ~50%% -> signal is noise (hardware issue)\n');
+end
+
+% ================= AUDIO =================
+rx_audio = bits_to_audio(rx_src(1:min(N_src,length(rx_src))));
+audiowrite('rx_audio.wav', rx_audio, Fs_hw);
+
+fprintf('Audio saved: rx_audio.wav\n');
+
+try
+sound(rx_audio, Fs_hw);
+catch
+end
+
+% ================= CONSTELLATION =================
+figure;
+N_plot = min(2000, length(rx_payload_sym));
+scatter(rx_payload_sym(1:N_plot), zeros(N_plot,1), '.');
+title(sprintf('Constellation (BER=%.4f)', BER));
+xlabel('In-phase'); grid on;
+
+% ================= FUNCTIONS =================
+function dec = diff_decode(d)
+d = double(d(:));
+dec = [d(1); xor(d(2:end), d(1:end-1))];
+end
+
+function aud = bits_to_audio(bits_in)
+bits_in = bits_in(:);
+rem8 = mod(length(bits_in),8);
+if rem8~=0
+bits_in = [bits_in; zeros(8-rem8,1)];
+end
+pcm = bi2de(reshape(bits_in,[],8),'left-msb');
+aud = (double(pcm)-128)/128;
+end

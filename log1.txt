@@ -1,0 +1,5 @@
+﻿Error using min
+Not enough input arguments.
+
+Error in Rx_new (line 117)
+seg = rx_corr(frame_start : min(frame_start+length(pn_ref)-1, end));
